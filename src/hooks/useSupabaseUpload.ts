@@ -19,6 +19,11 @@ const uploadUrl = (bucket: string, path: string) =>
 // generous for an image ≤5 MB, even on a slow mobile connection.
 const UPLOAD_TIMEOUT_MS = 90_000;
 
+// Hard ceiling on the pre-flight getSession() await. Reading the cached JWT is
+// normally instant; anything longer means supabase-js is stuck acquiring its
+// session lock, so we bail out rather than let the whole upload hang forever.
+const SESSION_TIMEOUT_MS = 8_000;
+
 interface UseSupabaseUploadOptions {
     bucket: string;
     onSuccess?: (publicUrl: string) => void;
@@ -72,17 +77,28 @@ export function useSupabaseUpload({ bucket, onSuccess, onError }: UseSupabaseUpl
 
             setState({ progress: 0, isUploading: true, error: null });
 
-            // Read the cached JWT. getSession() only hits the network if the token
-            // needs refreshing; the xhr.timeout below does not cover this await, so
-            // guard it explicitly and surface a clear message on failure.
+            // Read the cached JWT to authorise the upload. This is the single most
+            // important guard in the hook: getSession() acquires a navigator.locks
+            // lock to coordinate token refresh, and on mobile browsers (and across
+            // multiple tabs) that lock can DEADLOCK — a known supabase-js failure
+            // mode. When it hangs, the await below never resolves, so isUploading
+            // freezes on true AND the caller's in-progress guard never releases,
+            // which is exactly what made an upload work once and then be impossible
+            // to retry without a full page reload. The xhr.timeout further down only
+            // covers the network request, not this await, so we race getSession()
+            // against a hard timeout and turn any hang into a clean, retryable error.
             let token: string;
             try {
-                const {
-                    data: { session },
-                } = await supabaseRef.current.auth.getSession();
+                const sessionResult = await Promise.race([
+                    supabaseRef.current.auth.getSession(),
+                    new Promise<never>((_, reject) =>
+                        setTimeout(() => reject(new Error("SESSION_TIMEOUT")), SESSION_TIMEOUT_MS),
+                    ),
+                ]);
 
                 if (gen !== genRef.current) return; // superseded while awaiting
 
+                const session = sessionResult.data.session;
                 if (!session?.access_token) {
                     setState({ progress: 0, isUploading: false, error: "Not authenticated." });
                     onErrorRef.current?.(new Error("Not authenticated. Please log in again."));
@@ -93,7 +109,9 @@ export function useSupabaseUpload({ bucket, onSuccess, onError }: UseSupabaseUpl
                 if (gen !== genRef.current) return;
                 setState({ progress: 0, isUploading: false, error: "Session check failed." });
                 onErrorRef.current?.(
-                    new Error("Could not verify your session. Please try again."),
+                    new Error(
+                        "Could not verify your session. Please refresh the page and try again.",
+                    ),
                 );
                 return;
             }

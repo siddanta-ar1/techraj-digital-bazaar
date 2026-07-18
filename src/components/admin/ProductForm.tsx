@@ -158,10 +158,16 @@ export function ProductForm({ initialData, categories }: ProductFormProps) {
     const fileName = `${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
     const filePath = `product-images/${fileName}`;
 
-    // uploadInProgressRef is reset in onSuccess / onError above. We don't use
-    // try/finally here because tusUpload() resolving early (gen mismatch) is
-    // not an error — the hook already reset its own state in that case.
-    await tusUpload(file, filePath);
+    // The in-progress guard MUST be released no matter how the upload settles —
+    // success, error, early gen-mismatch resolve, or an unexpected throw. Leaving
+    // it stuck true is what previously made a second upload impossible until a
+    // full page reload. tusUpload() always resolves (never rejects), but the
+    // finally is the belt-and-suspenders guarantee that the ref can never latch.
+    try {
+      await tusUpload(file, filePath);
+    } finally {
+      uploadInProgressRef.current = false;
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
