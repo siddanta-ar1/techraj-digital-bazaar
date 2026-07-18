@@ -61,10 +61,19 @@ const nextConfig: NextConfig = {
   },
 
   images: {
+    // Vercel Image Optimization is disabled: on the current plan the /_next/image
+    // optimizer began returning 402 (OPTIMIZED_IMAGE_REQUEST_PAYMENT_REQUIRED)
+    // once the image quota was hit, which broke every not-yet-cached product
+    // image. Serving originals straight from Supabase's CDN sidesteps Vercel's
+    // image quota entirely. Product images are already small and CDN-backed, so
+    // the loss of on-the-fly resizing/WebP is negligible. remotePatterns are kept
+    // so optimization can be re-enabled later (e.g. after a plan upgrade) without
+    // reconfiguring allowed hosts.
+    unoptimized: true,
     remotePatterns: [
       {
         protocol: "https",
-        hostname: "**.supabase.co",
+        hostname: "bayreevaezoccjcjxtex.supabase.co",
         port: "",
         pathname: "/storage/v1/object/public/**",
       },
