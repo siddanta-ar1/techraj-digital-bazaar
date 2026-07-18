@@ -1,17 +1,22 @@
 "use client";
 
 import { useState, useRef, useCallback } from "react";
-import * as tus from "tus-js-client";
 import { createClient } from "@/lib/supabase/client";
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-const PROJECT_ID = SUPABASE_URL.replace("https://", "").split(".")[0];
-const TUS_ENDPOINT = `https://${PROJECT_ID}.storage.supabase.co/storage/v1/upload/resumable`;
+const ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
-// tus-js-client's browser XHR stack does not set xhr.timeout. A hanging TCP
-// connection (server accepts but never responds) will freeze isUploading=true
-// forever. This timeout covers both the getSession() await and the TUS
-// POST/PATCH requests. 90 s is generous for a product image ≤5 MB.
+// Standard single-request upload endpoint. Correct for files under 6 MB —
+// product images are capped at 5 MB client-side, so they always fit in one
+// request. (Supabase reserves the resumable/TUS endpoint for large files.)
+const uploadUrl = (bucket: string, path: string) =>
+    `${SUPABASE_URL}/storage/v1/object/${bucket}/${encodeURI(path)}`;
+
+// Hard ceiling for a single image upload. XMLHttpRequest.timeout guarantees the
+// request can never hang forever on a dead TCP connection — the exact failure
+// mode the previous tus-js-client implementation suffered from (it never set
+// xhr.timeout, which is what caused isUploading to freeze on true). 90 s is very
+// generous for an image ≤5 MB, even on a slow mobile connection.
 const UPLOAD_TIMEOUT_MS = 90_000;
 
 interface UseSupabaseUploadOptions {
@@ -33,201 +38,163 @@ export function useSupabaseUpload({ bucket, onSuccess, onError }: UseSupabaseUpl
         error: null,
     });
 
-    const uploadRef = useRef<tus.Upload | null>(null);
+    // The in-flight request, so a superseding upload() or abort() can cancel it.
+    const xhrRef = useRef<XMLHttpRequest | null>(null);
 
-    // Generation counter — incremented at the start of every upload() call and
-    // inside abort(). Every async callback closes over `gen` and drops itself
-    // if a newer generation has started by the time it fires.
-    const uploadGenRef = useRef(0);
+    // Generation counter — bumped at the start of every upload() call and inside
+    // abort(). Every async callback captures its generation and no-ops if a newer
+    // upload has superseded it by the time it fires, so a stale request can never
+    // clobber state owned by a newer one.
+    const genRef = useRef(0);
 
-    // Tracks the active hang-guard timeout so it can be cancelled on success,
-    // error, abort, or when a new upload supersedes the current one.
-    const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-    // Callbacks are stored in refs so TUS closures always call the latest
-    // version without being listed in useCallback deps.
+    // Callbacks stored in refs so async closures always call the latest version
+    // without needing to be listed in useCallback deps.
     const onSuccessRef = useRef(onSuccess);
     const onErrorRef = useRef(onError);
     onSuccessRef.current = onSuccess;
     onErrorRef.current = onError;
 
-    // Singleton Supabase client — recreating it inside useCallback deps caused
-    // an infinite re-render loop.
+    // Singleton Supabase client — only used to read the cached JWT and to build
+    // the public URL. Recreating it inside deps caused an infinite render loop.
     const supabaseRef = useRef(createClient());
-
-    // Internal helper: clear the active timeout safely.
-    const clearUploadTimeout = useCallback(() => {
-        if (timeoutRef.current !== null) {
-            clearTimeout(timeoutRef.current);
-            timeoutRef.current = null;
-        }
-    }, []);
 
     const upload = useCallback(
         async (file: File, path: string) => {
-            // ── Step 1: Advance generation BEFORE aborting. ──────────────────────
-            // tus-js-client v4's _emitError is suppressed once _aborted=true, but
-            // we advance gen first as a defence-in-depth guard against any edge
-            // where a callback might slip through before _aborted is set.
-            const gen = ++uploadGenRef.current;
+            // Advance generation first, then cancel any in-flight upload. Doing it
+            // in this order means the old request's abort/callbacks already see the
+            // new generation and bail out instead of resetting the new upload.
+            const gen = ++genRef.current;
 
-            // Cancel the previous hang-guard timeout so it can't fire for this
-            // generation and confuse state owned by the new upload.
-            clearUploadTimeout();
-
-            // Abort any in-flight TUS upload. .catch() silences unhandled
-            // rejections if the server-side DELETE fails (e.g. network error or
-            // upload not yet registered on the server).
-            if (uploadRef.current) {
-                uploadRef.current.abort(true).catch(() => {});
-                uploadRef.current = null;
+            if (xhrRef.current) {
+                xhrRef.current.abort();
+                xhrRef.current = null;
             }
 
             setState({ progress: 0, isUploading: true, error: null });
 
-            // ── Step 2: Arm the hang-guard timeout. ───────────────────────────────
-            // Covers two separate hang points:
-            //   a) getSession() awaiting a slow/unreachable Supabase auth endpoint.
-            //   b) TUS POST (create upload resource) or PATCH (send data) hanging
-            //      on a dead TCP connection — tus-js-client sets no xhr.timeout.
-            // When the timer fires it aborts any live TUS upload, advances gen to
-            // suppress stale callbacks, resets UI state, and fires onError.
-            timeoutRef.current = setTimeout(() => {
-                if (gen !== uploadGenRef.current) return; // superseded, no-op
-
-                // Advance gen so any in-flight TUS callback is dropped after this.
-                uploadGenRef.current++;
-                if (uploadRef.current) {
-                    uploadRef.current.abort(true).catch(() => {});
-                    uploadRef.current = null;
-                }
-                setState({ progress: 0, isUploading: false, error: "Upload timed out" });
-                onErrorRef.current?.(
-                    new Error("Upload timed out. Please check your connection and try again."),
-                );
-            }, UPLOAD_TIMEOUT_MS);
-
-            const supabase = supabaseRef.current;
-
+            // Read the cached JWT. getSession() only hits the network if the token
+            // needs refreshing; the xhr.timeout below does not cover this await, so
+            // guard it explicitly and surface a clear message on failure.
+            let token: string;
             try {
-                // getSession() only reads the cached JWT — no server round-trip
-                // unless the token needs refreshing. The hang-guard above covers
-                // the case where a refresh stalls indefinitely.
                 const {
                     data: { session },
-                } = await supabase.auth.getSession();
+                } = await supabaseRef.current.auth.getSession();
+
+                if (gen !== genRef.current) return; // superseded while awaiting
 
                 if (!session?.access_token) {
-                    throw new Error("Not authenticated. Please log in again.");
-                }
-
-                // Guard the async gap between getSession() resolving and TUS
-                // starting. If the user selected a second file (or clicked Cancel)
-                // while getSession() was in-flight, bail out cleanly.
-                if (gen !== uploadGenRef.current) {
-                    clearUploadTimeout();
+                    setState({ progress: 0, isUploading: false, error: "Not authenticated." });
+                    onErrorRef.current?.(new Error("Not authenticated. Please log in again."));
                     return;
                 }
-
-                return new Promise<string>((resolve, reject) => {
-                    const tusUpload = new tus.Upload(file, {
-                        endpoint: TUS_ENDPOINT,
-                        retryDelays: [0, 1000, 3000, 5000],
-                        headers: {
-                            authorization: `Bearer ${session.access_token}`,
-                            "x-upsert": "true",
-                        },
-                        uploadDataDuringCreation: true,
-                        removeFingerprintOnSuccess: true,
-                        metadata: {
-                            bucketName: bucket,
-                            objectName: path,
-                            contentType: file.type,
-                            cacheControl: "3600",
-                        },
-                        chunkSize: 6 * 1024 * 1024, // Supabase requires exactly 6 MB chunks
-                        onError: (err) => {
-                            // Always clear the timeout on terminal events, even for stale
-                            // uploads — the timeout belongs to the active gen so clearing
-                            // it when gen mismatches is safe (the new upload set its own).
-                            if (gen !== uploadGenRef.current) {
-                                clearUploadTimeout();
-                                return;
-                            }
-                            clearUploadTimeout();
-                            const error = err instanceof Error ? err : new Error(String(err));
-                            setState({ progress: 0, isUploading: false, error: error.message });
-                            onErrorRef.current?.(error);
-                            reject(error);
-                        },
-                        onProgress: (bytesUploaded, bytesTotal) => {
-                            if (gen !== uploadGenRef.current) return;
-                            const percentage = Math.round((bytesUploaded / bytesTotal) * 100);
-                            setState((prev) => ({ ...prev, progress: percentage }));
-                        },
-                        onSuccess: () => {
-                            if (gen !== uploadGenRef.current) {
-                                clearUploadTimeout();
-                                return;
-                            }
-                            clearUploadTimeout();
-                            const {
-                                data: { publicUrl },
-                            } = supabase.storage.from(bucket).getPublicUrl(path);
-                            setState({ progress: 100, isUploading: false, error: null });
-                            onSuccessRef.current?.(publicUrl);
-                            resolve(publicUrl);
-                        },
-                    });
-
-                    uploadRef.current = tusUpload;
-
-                    // Skip fingerprint lookup for files that fit in a single chunk —
-                    // the extra round-trip adds latency for typical product images.
-                    if (file.size > 6 * 1024 * 1024) {
-                        tusUpload.findPreviousUploads().then((previousUploads) => {
-                            if (gen !== uploadGenRef.current) return;
-                            if (previousUploads.length) {
-                                tusUpload.resumeFromPreviousUpload(previousUploads[0]);
-                            }
-                            tusUpload.start();
-                        });
-                    } else {
-                        tusUpload.start();
-                    }
-                });
-            } catch (err: any) {
-                if (gen !== uploadGenRef.current) {
-                    clearUploadTimeout();
-                    return;
-                }
-                clearUploadTimeout();
-                const error = err instanceof Error ? err : new Error(String(err));
-                setState({ progress: 0, isUploading: false, error: error.message });
-                onErrorRef.current?.(error);
-                throw error;
+                token = session.access_token;
+            } catch {
+                if (gen !== genRef.current) return;
+                setState({ progress: 0, isUploading: false, error: "Session check failed." });
+                onErrorRef.current?.(
+                    new Error("Could not verify your session. Please try again."),
+                );
+                return;
             }
+
+            return new Promise<string>((resolve) => {
+                const xhr = new XMLHttpRequest();
+                xhrRef.current = xhr;
+
+                xhr.open("POST", uploadUrl(bucket, path));
+                // Both headers mirror what supabase-js sends, so the storage gateway
+                // authorises the request exactly as the SDK would.
+                xhr.setRequestHeader("authorization", `Bearer ${token}`);
+                xhr.setRequestHeader("apikey", ANON_KEY);
+                xhr.setRequestHeader("x-upsert", "true");
+                xhr.setRequestHeader("cache-control", "3600");
+                if (file.type) xhr.setRequestHeader("content-type", file.type);
+
+                // The key fix: a real, enforced timeout on the request itself.
+                xhr.timeout = UPLOAD_TIMEOUT_MS;
+
+                xhr.upload.onprogress = (e) => {
+                    if (gen !== genRef.current || !e.lengthComputable) return;
+                    setState((prev) => ({
+                        ...prev,
+                        progress: Math.round((e.loaded / e.total) * 100),
+                    }));
+                };
+
+                // Terminal-failure handler shared by error/timeout/non-2xx. Clears
+                // the ref, drops out silently if superseded, otherwise resets state
+                // and fires onError. Always resolves (never rejects) so callers that
+                // `await upload()` don't need a try/catch.
+                const failWith = (message: string) => {
+                    if (xhrRef.current === xhr) xhrRef.current = null;
+                    if (gen !== genRef.current) {
+                        resolve("");
+                        return;
+                    }
+                    setState({ progress: 0, isUploading: false, error: message });
+                    onErrorRef.current?.(new Error(message));
+                    resolve("");
+                };
+
+                xhr.onload = () => {
+                    if (xhrRef.current === xhr) xhrRef.current = null;
+                    if (gen !== genRef.current) {
+                        resolve("");
+                        return;
+                    }
+
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        const {
+                            data: { publicUrl },
+                        } = supabaseRef.current.storage.from(bucket).getPublicUrl(path);
+                        setState({ progress: 100, isUploading: false, error: null });
+                        onSuccessRef.current?.(publicUrl);
+                        resolve(publicUrl);
+                        return;
+                    }
+
+                    // Surface the storage API's own error message when present
+                    // (e.g. mime-type not allowed, file too large, RLS denial).
+                    let message = `Upload failed (${xhr.status}). Please try again.`;
+                    try {
+                        const body = JSON.parse(xhr.responseText);
+                        if (body?.message) message = body.message;
+                    } catch {
+                        /* non-JSON error body — keep the generic message */
+                    }
+                    setState({ progress: 0, isUploading: false, error: message });
+                    onErrorRef.current?.(new Error(message));
+                    resolve("");
+                };
+
+                xhr.onerror = () =>
+                    failWith("Network error during upload. Please check your connection and try again.");
+                xhr.ontimeout = () =>
+                    failWith("Upload timed out. Please check your connection and try again.");
+                // Abort is user- or supersede-initiated; abort()/the new upload
+                // already own state, so just settle the promise cleanly.
+                xhr.onabort = () => {
+                    if (xhrRef.current === xhr) xhrRef.current = null;
+                    resolve("");
+                };
+
+                xhr.send(file);
+            });
         },
-        [bucket, clearUploadTimeout],
+        [bucket],
     );
 
     const abort = useCallback(() => {
-        // Clear the hang-guard before advancing gen — if the timeout fired in
-        // the same JS turn (impossible in single-threaded JS, but defensive),
-        // clearing it first means it can never race with the gen advance below.
-        clearUploadTimeout();
-
-        // Advance gen BEFORE abort() so that if tus-js-client fires any callback
-        // synchronously inside abort() (not observed in v4, but defensive), those
-        // callbacks see the new gen value and correctly bail out.
-        uploadGenRef.current++;
-
-        if (uploadRef.current) {
-            uploadRef.current.abort(true).catch(() => {});
-            uploadRef.current = null;
+        // Advance gen before aborting so any callback that fires during abort()
+        // sees the new generation and bails out.
+        genRef.current++;
+        if (xhrRef.current) {
+            xhrRef.current.abort();
+            xhrRef.current = null;
         }
         setState({ progress: 0, isUploading: false, error: null });
-    }, [clearUploadTimeout]);
+    }, []);
 
     const reset = useCallback(() => {
         setState({ progress: 0, isUploading: false, error: null });
